@@ -107,6 +107,13 @@ fn parse_count(s: &str) -> Result<usize, String> {
     if !f.is_finite() || f < 1.0 {
         return Err(format!("count {s:?} is not a positive number"));
     }
+    if f.fract() != 0.0 {
+        return Err(format!("count {s:?} is not a whole number"));
+    }
+    const USIZE_OVERFLOW: f64 = (1u128 << usize::BITS) as f64;
+    if f >= USIZE_OVERFLOW {
+        return Err(format!("count {s:?} exceeds maximum usize"));
+    }
     Ok(f as usize)
 }
 
@@ -179,46 +186,26 @@ fn verify() -> i32 {
     0
 }
 
-fn main() -> std::process::ExitCode {
-    let args = Args::parse();
-    if args.verify {
-        return std::process::ExitCode::from(verify() as u8);
-    }
-
-    let n = match parse_count(&args.cells) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return std::process::ExitCode::from(2);
-        }
-    };
-    let pheno = parse_phenotype(&args.phenotype).unwrap();
-    let tx = parse_treatment(&args.treatment).unwrap();
+fn run_with_args(args: &Args) -> Result<serde_json::Value, String> {
+    let n = parse_count(&args.cells)?;
+    let pheno = parse_phenotype(&args.phenotype)?;
+    let tx = parse_treatment(&args.treatment)?;
 
     let mut params = Params::default();
     let mut applied = serde_json::Map::new();
     if let Some(js) = &args.params {
-        let ov = match parse_param_overrides_json(js) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("bad --params: {e}");
-                return std::process::ExitCode::from(2);
-            }
-        };
+        let ov = parse_param_overrides_json(js).map_err(|e| format!("bad --params: {e}"))?;
         for (k, v) in &ov {
             applied.insert(k.clone(), serde_json::json!(v));
         }
-        if let Err(e) = apply_param_overrides(&mut params, ov) {
-            eprintln!("bad --params: {e}");
-            return std::process::ExitCode::from(2);
-        }
+        apply_param_overrides(&mut params, ov).map_err(|e| format!("bad --params: {e}"))?;
     }
 
     let t0 = Instant::now();
     let r = run_condition(pheno, tx, &params, n, &args.phenotype, &args.treatment);
     let secs = t0.elapsed().as_secs_f64();
 
-    let out = serde_json::json!({
+    Ok(serde_json::json!({
         "label": args.label,
         "phenotype": args.phenotype,
         "treatment": args.treatment,
@@ -239,7 +226,232 @@ fn main() -> std::process::ExitCode {
                          else { "override map supplied" },
         "wall_seconds": secs,
         "cells_per_cpu_second": n as f64 / secs.max(1e-9),
-    });
-    println!("{}", serde_json::to_string(&out).unwrap());
-    std::process::ExitCode::SUCCESS
+    }))
+}
+
+fn main() -> std::process::ExitCode {
+    let args = Args::parse();
+    if args.verify {
+        return std::process::ExitCode::from(verify() as u8);
+    }
+
+    match run_with_args(&args) {
+        Ok(out) => {
+            println!("{}", serde_json::to_string(&out).unwrap());
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_count_accepts_integers_underscores_and_shorthand() {
+        assert_eq!(parse_count("1").unwrap(), 1);
+        assert_eq!(parse_count(" 42 ").unwrap(), 42);
+        assert_eq!(parse_count("1_000_000").unwrap(), 1_000_000);
+        assert_eq!(parse_count("1.0").unwrap(), 1);
+        assert_eq!(parse_count("1e6").unwrap(), 1_000_000);
+        assert_eq!(parse_count("2.5e10").unwrap(), 25_000_000_000);
+    }
+
+    #[test]
+    fn parse_count_rejects_zero_negative_fractional_and_overflow() {
+        for bad in [
+            "", "   ", "abc", "0", "0.0", "-1", "-0", "0e9", "-1e3", "1e-3", "0.5", "1.5", "2.5e0",
+            "NaN", "inf", "-inf", "1e20", "1e300",
+        ] {
+            let err = parse_count(bad).unwrap_err();
+            assert!(!err.is_empty(), "expected error message for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_phenotype_normalizes_case_and_separators() {
+        assert_eq!(
+            parse_phenotype("Glycolytic").unwrap(),
+            Phenotype::Glycolytic
+        );
+        assert_eq!(parse_phenotype("oxphos").unwrap(), Phenotype::OXPHOS);
+        assert_eq!(parse_phenotype("PERSISTER").unwrap(), Phenotype::Persister);
+        assert_eq!(
+            parse_phenotype("Persister-Nrf2").unwrap(),
+            Phenotype::PersisterNrf2
+        );
+        assert_eq!(
+            parse_phenotype("persister_nrf2").unwrap(),
+            Phenotype::PersisterNrf2
+        );
+        let err = parse_phenotype("unknown-cell").unwrap_err();
+        assert!(err.contains("unknown phenotype"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn parse_treatment_matches_case_insensitively() {
+        assert_eq!(parse_treatment("Control").unwrap(), Treatment::Control);
+        assert_eq!(parse_treatment("rsl3").unwrap(), Treatment::RSL3);
+        assert_eq!(parse_treatment("SDT").unwrap(), Treatment::SDT);
+        assert_eq!(parse_treatment("pdt").unwrap(), Treatment::PDT);
+        let err = parse_treatment("erastin").unwrap_err();
+        assert!(err.contains("unknown treatment"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn zero_event_bound_follows_rule_of_three() {
+        assert!((zero_event_bound(1_000_000) - 3e-6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn figure_7_table_entries_are_valid() {
+        assert_eq!(FIGURE_7.len(), 6);
+        for (pheno, tx, rate) in FIGURE_7 {
+            assert!(
+                parse_phenotype(pheno).is_ok(),
+                "bad FIGURE_7 phenotype {pheno}"
+            );
+            assert!(parse_treatment(tx).is_ok(), "bad FIGURE_7 treatment {tx}");
+            assert!(
+                (0.0..=1.0).contains(rate),
+                "out-of-range FIGURE_7 rate {rate} for {pheno}/{tx}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_with_args_returns_errors_without_panicking() {
+        for argv in [
+            [
+                "sim-scale",
+                "--cells",
+                "0",
+                "--phenotype",
+                "Glycolytic",
+                "--treatment",
+                "RSL3",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "1.5",
+                "--phenotype",
+                "Glycolytic",
+                "--treatment",
+                "RSL3",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "1e25",
+                "--phenotype",
+                "Glycolytic",
+                "--treatment",
+                "RSL3",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "10",
+                "--phenotype",
+                "bogus",
+                "--treatment",
+                "RSL3",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "10",
+                "--phenotype",
+                "Persister",
+                "--treatment",
+                "bogus",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "10",
+                "--params",
+                "not-json",
+                "--treatment",
+                "RSL3",
+            ],
+            [
+                "sim-scale",
+                "--cells",
+                "10",
+                "--params",
+                "{\"no_such_param\":1.0}",
+                "--treatment",
+                "RSL3",
+            ],
+        ] {
+            let args = match Args::try_parse_from(argv) {
+                Ok(a) => a,
+                Err(e) => panic!("clap failed to parse {argv:?}: {e}"),
+            };
+            let err = run_with_args(&args).unwrap_err();
+            assert!(!err.is_empty(), "expected non-empty error for {argv:?}");
+        }
+    }
+
+    #[test]
+    fn run_with_args_emits_expected_json_fields() {
+        let default_args = match Args::try_parse_from([
+            "sim-scale",
+            "--cells",
+            "8",
+            "--phenotype",
+            "Glycolytic",
+            "--treatment",
+            "Control",
+            "--label",
+            "smoke-default",
+        ]) {
+            Ok(a) => a,
+            Err(e) => panic!("clap parse error: {e}"),
+        };
+        let out = run_with_args(&default_args).unwrap();
+        assert_eq!(out["label"], "smoke-default");
+        assert_eq!(out["phenotype"], "Glycolytic");
+        assert_eq!(out["treatment"], "Control");
+        assert_eq!(out["n_cells"], 8);
+        assert_eq!(
+            out["params_source"],
+            "Params::default() (IN-VIVO, uncalibrated)"
+        );
+        assert_eq!(out["param_overrides"], serde_json::json!({}));
+        assert_eq!(
+            out["observed_zero"],
+            serde_json::json!(out["n_dead"].as_u64() == Some(0))
+        );
+        assert!((out["zero_event_upper_bound_95"].as_f64().unwrap() - 3.0 / 8.0).abs() < 1e-12);
+
+        let override_args = match Args::try_parse_from([
+            "sim-scale",
+            "--cells",
+            "8",
+            "--phenotype",
+            "Persister",
+            "--treatment",
+            "RSL3",
+            "--label",
+            "smoke-override",
+            "--params",
+            "{\"lp_propagation\":0.5}",
+        ]) {
+            Ok(a) => a,
+            Err(e) => panic!("clap parse error: {e}"),
+        };
+        let ov_out = run_with_args(&override_args).unwrap();
+        assert_eq!(ov_out["params_source"], "override map supplied");
+        assert_eq!(
+            ov_out["param_overrides"],
+            serde_json::json!({"lp_propagation": 0.5})
+        );
+    }
 }
